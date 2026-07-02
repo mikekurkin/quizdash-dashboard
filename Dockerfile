@@ -26,6 +26,7 @@ WORKDIR /app
 # Set environment variables
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV NODE_OPTIONS="--max-old-space-size=1536"
 
 # Install necessary production tools
 RUN apk add --no-cache tini curl
