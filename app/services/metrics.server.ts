@@ -3,6 +3,20 @@ import type { DerivedData } from '~/schemas/derivedData'
 import type { BaseGameResult } from '~/schemas/gameResult'
 import type { PackMetrics } from '~/schemas/pack'
 
+/**
+ * Max of a mapped numeric field without allocating an intermediate array or
+ * spreading a large array into Math.max (which is slow and can overflow the call
+ * stack). Returns -Infinity for an empty input, matching Math.max(...[]).
+ */
+function maxOf<T>(items: T[], fn: (item: T) => number): number {
+  let max = -Infinity
+  for (const item of items) {
+    const value = fn(item)
+    if (value > max) max = value
+  }
+  return max
+}
+
 export class MetricsCalculator {
   calculateMetrics(results: BaseGameResult[]): DerivedData {
     console.log('try to get derived data')
@@ -170,11 +184,11 @@ export class MetricsCalculator {
     }
 
     for (const [gameId, gameResults] of gameResultsMap) {
-      maxSums.games.set(gameId, Math.max(...gameResults.map((r) => r.sum)))
+      maxSums.games.set(gameId, maxOf(gameResults, (r) => r.sum))
     }
 
     for (const [packId, packResults] of packResultsMap) {
-      maxSums.packs.set(packId, Math.max(...packResults.map((r) => r.sum)))
+      maxSums.packs.set(packId, maxOf(packResults, (r) => r.sum))
     }
 
     return Object.fromEntries(
@@ -379,7 +393,7 @@ export class MetricsCalculator {
     const top10Results = packResults.slice(0, 10)
 
     let sumTotal = 0
-    const maxRounds = Math.max(...packResults.map((r) => r.rounds.length))
+    const maxRounds = maxOf(packResults, (r) => r.rounds.length)
     const roundTotals = new Array(maxRounds).fill(0)
     const roundCounts = new Array(maxRounds).fill(0)
 
@@ -441,7 +455,7 @@ export class MetricsCalculator {
     const top10Results = gameResults.slice(0, 10)
 
     let sumTotal = 0
-    const maxRounds = Math.max(...gameResults.map((r) => r.rounds.length))
+    const maxRounds = maxOf(gameResults, (r) => r.rounds.length)
     const roundTotals = new Array(maxRounds).fill(0)
     const roundCounts = new Array(maxRounds).fill(0)
 

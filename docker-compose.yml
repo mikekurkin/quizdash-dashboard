@@ -7,8 +7,12 @@ services:
     ports:
       - "3000:3000"
 
+    mem_limit: 1800m
+    mem_reservation: 512m
+
     environment:
       - NODE_ENV=production
+      - NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=1536}
       - MAXMIND_ACCOUNT_ID=${MAXMIND_ACCOUNT_ID}
       - MAXMIND_LICENSE_KEY=${MAXMIND_LICENSE_KEY}
       - MAXMIND_DB_PATH=${MAXMIND_DB_PATH:-/app/data/geoip/GeoLite2-City.mmdb}

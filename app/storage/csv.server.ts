@@ -5,13 +5,7 @@ import { getDataSourceConfig } from '~/config/environment.server'
 import { City, CitySchema } from '~/schemas/city'
 import { DerivedData } from '~/schemas/derivedData'
 import { BaseGame, BaseGameSchema, Game, GamesResponse, GamesResponseSchema } from '~/schemas/game'
-import {
-  BaseGameResult,
-  BaseGameResultSchema,
-  GameResult,
-  GameResultsResponse,
-  MinimalGameResult,
-} from '~/schemas/gameResult'
+import { BaseGameResult, GameResult, GameResultsResponse, MinimalGameResult } from '~/schemas/gameResult'
 import { Pack } from '~/schemas/pack'
 import { Rank, RankSchema } from '~/schemas/rank'
 import { BaseSeries, BaseSeriesSchema, Series } from '~/schemas/series'
@@ -86,7 +80,9 @@ export class CsvStorage implements Storage {
 
   private cache = {
     games: new CsvCache<BaseGame[], RawCsvGame[]>('games.csv', this.dataDir),
-    results: new CsvCache<BaseGameResult[], RawCsvResult[]>('results.csv', this.dataDir),
+    // Producer type is the transformed type: getRawGameResults streams + transforms
+    // in a single pass (transformData is identity), so raw rows are never materialized.
+    results: new CsvCache<BaseGameResult[], BaseGameResult[]>('results.csv', this.dataDir),
     teams: new CsvCache<Team[], RawCsvTeam[]>('teams.csv', this.dataDir),
     cities: new CsvCache<City[], RawCsvCity[]>('cities.csv', this.dataDir),
     series: new CsvCache<BaseSeries[], RawCsvSeries[]>('series.csv', this.dataDir),
@@ -126,6 +122,11 @@ export class CsvStorage implements Storage {
 
   private calculator = new MetricsCalculator()
   private dataSourceConfig = config
+
+  // Guards against overlapping refreshes. The heavy ingest (preloadCriticalCaches)
+  // runs in the background, so the lock is held until that finishes — otherwise a
+  // second webhook could start a parallel ingest and double peak memory.
+  private refreshInProgress = false
 
   constructor() {
     // Initialize data and then preload caches
@@ -175,9 +176,23 @@ export class CsvStorage implements Storage {
    * Refresh data from external source (used by the refresh-data route)
    */
   public async refreshData(): Promise<boolean> {
-    const success = await dataSyncService.syncDataFromGitHub()
+    // Skip if a refresh (including its background preload) is still running.
+    // Data grows slowly and pushes are infrequent, so coalescing to the in-flight
+    // run is an acceptable tradeoff for never running two ingests at once.
+    if (this.refreshInProgress) {
+      console.log('Data refresh already in progress, skipping concurrent request')
+      return true
+    }
 
-    if (success) {
+    this.refreshInProgress = true
+    try {
+      const success = await dataSyncService.syncDataFromGitHub()
+
+      if (!success) {
+        this.refreshInProgress = false
+        return false
+      }
+
       console.log('Data refresh successful, invalidating caches')
 
       // Clear indexes since data has changed
@@ -186,14 +201,22 @@ export class CsvStorage implements Storage {
       // Invalidate all caches
       Object.values(this.cache).forEach((cache) => cache.invalidate())
 
-      // Asynchronously preload the most computationally expensive data
-      // This happens in the background after returning success response to the client
-      this.preloadCriticalCaches().catch((error) => {
-        console.error('Error preloading caches after refresh:', error)
-      })
-    }
+      // Asynchronously preload the most computationally expensive data. This happens
+      // after returning success to the client; the refresh lock is held until it
+      // completes so a concurrent refresh can't run a parallel heavy ingest.
+      this.preloadCriticalCaches()
+        .catch((error) => {
+          console.error('Error preloading caches after refresh:', error)
+        })
+        .finally(() => {
+          this.refreshInProgress = false
+        })
 
-    return success
+      return true
+    } catch (error) {
+      this.refreshInProgress = false
+      throw error
+    }
   }
 
   /**
@@ -232,9 +255,11 @@ export class CsvStorage implements Storage {
   // Raw data methods
   private async getRawGameResults(): Promise<BaseGameResult[]> {
     return this.cache.results.get(
-      () => this.readCsvFile('results.csv'),
-      async (records) => {
-        // Fetch related data in parallel
+      // Fuse parse + transform into a single streaming pass. The raw records are
+      // never materialized into an array: each row is transformed and released as
+      // it arrives, so the 68MB results.csv does not exist twice in memory.
+      async () => {
+        // Fetch related data first; needed to resolve each row.
         const [games, teams, ranks] = await Promise.all([this.getRawGames(), this.getRawTeams(), this.getRanks()])
 
         // Create lookup maps with string keys
@@ -242,59 +267,75 @@ export class CsvStorage implements Storage {
         const teamsMap = new Map(teams.map((t) => [String(t._id), t]))
         const ranksMap = new Map(ranks.map((r) => [String(r._id), r]))
 
-        // Parse results in batches
+        // Rebuild the manual indexes inline during this pass to avoid a second
+        // full O(N) scan later (see getGameResultsByCity / getTeamResults).
+        this.resultsByTeam.clear()
+        this.resultsByCity.clear()
+
         const parsedResults: BaseGameResult[] = []
-        const batchSize = 1000
-        let _batchParsed = 0
-        let _batchSkipped = 0
+        let _parsed = 0
+        let _skipped = 0
 
-        for (let i = 0; i < records.length; i += batchSize) {
-          const batch = records.slice(i, i + batchSize)
+        await this.streamCsvRecords<RawCsvResult>('results.csv', (record) => {
+          try {
+            // Ensure IDs are strings
+            const gameId = String(record.game_id)
+            const teamId = String(record.team_id)
+            const rankId = record.rank_id ? String(record.rank_id) : null
 
-          for (const record of batch) {
-            try {
-              // Ensure IDs are strings
-              const gameId = String(record.game_id)
-              const teamId = String(record.team_id)
-              const rankId = record.rank_id ? String(record.rank_id) : null
+            const game = gamesMap.get(gameId)
+            const team = teamsMap.get(teamId)
+            const rank = rankId ? ranksMap.get(rankId) : null
 
-              const game = gamesMap.get(gameId)
-              const team = teamsMap.get(teamId)
-              const rank = rankId ? ranksMap.get(rankId) : null
-
-              if (!game || !team) {
-                _batchSkipped++
-                continue
-              }
-
-              // If rank_id exists but rank not found, skip
-              if (rankId && !rank) {
-                _batchSkipped++
-                continue
-              }
-
-              const rounds = record.rounds.split(',').map(Number)
-              const parsed = BaseGameResultSchema.parse({
-                _id: String(record._id),
-                game,
-                team,
-                rank,
-                rounds,
-                sum: rounds.reduce((a, b) => a + b, 0),
-                place: Number(record.place),
-                has_errors: record.has_errors === 'true',
-              })
-
-              parsedResults.push(parsed)
-              _batchParsed++
-            } catch (e) {
-              _batchSkipped++
+            if (!game || !team) {
+              _skipped++
+              return
             }
+
+            // If rank_id exists but rank not found, skip
+            if (rankId && !rank) {
+              _skipped++
+              return
+            }
+
+            const rounds = record.rounds.split(',').map(Number)
+            // Construct directly instead of BaseGameResultSchema.parse(): the fields
+            // are already coerced above, and Zod would deep-clone the shared game/team
+            // objects per row (large resident cost). Sharing the map references keeps
+            // one game/team object across all its results.
+            const result: BaseGameResult = {
+              _id: String(record._id),
+              game,
+              team,
+              rank: rank ?? null,
+              rounds,
+              sum: rounds.reduce((a, b) => a + b, 0),
+              place: Number(record.place),
+              has_errors: record.has_errors === 'true',
+            }
+
+            parsedResults.push(result)
+
+            // Index by team
+            const teamResults = this.resultsByTeam.get(result.team._id)
+            if (teamResults) teamResults.push(result)
+            else this.resultsByTeam.set(result.team._id, [result])
+
+            // Index by city
+            const cityId = result.game.city._id
+            const cityResults = this.resultsByCity.get(cityId)
+            if (cityResults) cityResults.push(result)
+            else this.resultsByCity.set(cityId, [result])
+
+            _parsed++
+          } catch (e) {
+            _skipped++
           }
-        }
+        })
 
         return parsedResults
-      }
+      },
+      (results) => results
     )
   }
 
@@ -816,22 +857,48 @@ export class CsvStorage implements Storage {
   }
 
   private async readCsvFile<T>(filename: string, options: { columns: boolean } = { columns: true }): Promise<T[]> {
-    const filePath = path.join(DATA_DIR, filename)
     const records: T[] = []
+    await this.streamCsvRecords<T>(filename, (record) => records.push(record), options)
+    return records
+  }
+
+  /**
+   * Stream a CSV file and invoke `onRecord` for each row without ever holding the
+   * full raw record set in memory. Callers that need to transform a large file
+   * (e.g. results.csv) should build their output here so the raw and transformed
+   * copies never coexist. `onRecord` must handle its own per-row errors; a throw
+   * aborts the stream and rejects.
+   */
+  private streamCsvRecords<T>(
+    filename: string,
+    onRecord: (record: T) => void,
+    options: { columns: boolean } = { columns: true }
+  ): Promise<void> {
+    const filePath = path.join(DATA_DIR, filename)
 
     return new Promise((resolve, reject) => {
-      createReadStream(filePath, { highWaterMark: 64 * 1024 }) // 64KB chunks
-        .pipe(
-          parse({
-            columns: options.columns,
-            skip_empty_lines: true,
-            bom: true,
-            cast: false,
-            cast_date: false,
-          })
-        )
-        .on('data', (record) => records.push(record))
-        .on('end', () => resolve(records))
+      const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 }) // 64KB chunks
+      const parser = stream.pipe(
+        parse({
+          columns: options.columns,
+          skip_empty_lines: true,
+          bom: true,
+          cast: false,
+          cast_date: false,
+        })
+      )
+
+      parser
+        .on('data', (record: T) => {
+          try {
+            onRecord(record)
+          } catch (err) {
+            parser.destroy()
+            stream.destroy()
+            reject(err)
+          }
+        })
+        .on('end', () => resolve())
         .on('error', reject)
     })
   }
